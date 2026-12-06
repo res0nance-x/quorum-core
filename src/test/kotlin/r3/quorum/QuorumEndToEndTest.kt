@@ -570,7 +570,9 @@ class QuorumEndToEndTest {
                 fecRate = FecRate.RATE_3_4,
                 latticeType = LatticeType.HEX,
                 medium = TargetMedium.SCREEN,
-                renderPitchPx = 8
+                renderPitchPx = 8,
+                minAnchorCols = 5,
+                minAnchorRows = 4
             )
         )
         assertEquals(73, enc.spec.cols)
@@ -684,6 +686,77 @@ class QuorumEndToEndTest {
             assertEquals(mime, dec.payload!!.metadata.mimeType)
             assertArrayEquals(bytes, dec.payload!!.data)
         }
+    }
+
+    @Test
+    fun `compact 41x42 url code decodes across all four rotations and handheld blur`() {
+        val urlBytes = "https://quorum.example/card/ian".toByteArray(Charsets.UTF_8)
+        val meta = QuorumMetadata(mimeType = "text/plain")
+        val est = QuorumCodec.estimate(urlBytes, meta)
+        assertTrue(est.fits)
+        assertEquals(CapacityTier.COMPACT, est.tier)
+
+        val enc = QuorumCodec.encode(urlBytes, meta, QuorumCodec.MONITOR_CONSERVATIVE_OPTIONS)
+        assertEquals(41, enc.spec.cols)
+        assertEquals(42, enc.spec.rows)
+        assertEquals(9, enc.spec.totalAnchors)
+        assertEquals(1, enc.fecBlockCount)
+        assertEquals(est.spec, enc.spec)
+
+        // 1. Clean rendered linear image
+        val cleanDec = QuorumCodec.decode(listOf(enc.linearImage))
+        assertTrue("Expected clean 41x42 decode to succeed", cleanDec.succeeded)
+        assertEquals(9, cleanDec.geometry!!.detectedAnchors)
+        assertEquals(100.0, cleanDec.geometry!!.polarityMatchPct, 1e-6)
+        assertArrayEquals(urlBytes, cleanDec.payload!!.data)
+
+        // 2. All four cardinal rotations (0, 90, 180, 270 deg)
+        for (deg in listOf(0.0, 90.0, 180.0, 270.0)) {
+            val sim = OpticalChannelSimulator.simulate(
+                enc.spec,
+                enc.cellRgb,
+                DistortionConfig(
+                    outputWidth = 960,
+                    outputHeight = 960,
+                    scalePxPerCell = 14.0,
+                    rotationDeg = deg,
+                    blurSigmaPx = 0.5,
+                    noiseSigma = 0.015f,
+                    quantize8BitSrgb = true,
+                    seed = 9100L + deg.toLong()
+                )
+            )
+            val rotDec = QuorumCodec.decode(listOf(sim.linearImage))
+            assertTrue("Expected 41x42 decode at ${deg}deg to succeed (${rotDec.failureStage})", rotDec.succeeded)
+            assertEquals(9, rotDec.geometry!!.detectedAnchors)
+            assertEquals(100.0, rotDec.geometry!!.polarityMatchPct, 1e-6)
+            assertArrayEquals(urlBytes, rotDec.payload!!.data)
+        }
+
+        // 3. Handheld tilted, Bayer-demosaiced business-card shot
+        val cardShot = OpticalChannelSimulator.simulate(
+            enc.spec,
+            enc.cellRgb,
+            DistortionConfig(
+                outputWidth = 1000,
+                outputHeight = 900,
+                scalePxPerCell = 15.0,
+                rotationDeg = 4.0,
+                tiltXDeg = 7.0,
+                tiltYDeg = -5.0,
+                blurSigmaPx = 0.8,
+                vignetteStrength = 0.15,
+                simulateBayerDemosaic = true,
+                noiseSigma = 0.02f,
+                quantize8BitSrgb = true,
+                seed = 9201L
+            )
+        )
+        val cardDec = QuorumCodec.decode(listOf(cardShot.linearImage))
+        assertTrue("Expected tilted handheld 41x42 decode to succeed (${cardDec.failureStage})", cardDec.succeeded)
+        assertEquals(9, cardDec.geometry!!.detectedAnchors)
+        assertEquals(100.0, cardDec.geometry!!.polarityMatchPct, 1e-6)
+        assertArrayEquals(urlBytes, cardDec.payload!!.data)
     }
 
     private fun writePng24(srgb: RgbImage, file: File) {

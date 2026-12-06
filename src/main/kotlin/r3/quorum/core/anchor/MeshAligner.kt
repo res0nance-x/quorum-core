@@ -541,15 +541,19 @@ object MeshAligner {
         fun isGoodAuto(res: AutoAlignmentResult): Boolean {
             val m = res.provisionalMesh ?: return false
             val minFrac = if (m.totalCount >= 80) 0.85 else 0.90
-            return res.attempt.placedNodeCount >= 12 &&
+            val minPlaced = min(12, m.totalCount)
+            return res.attempt.placedNodeCount >= minPlaced &&
                 m.detectedCount >= (m.totalCount * minFrac).toInt()
         }
+
+        fun meshQuality(m: AlignedMesh): Double =
+            m.detectedCount.toDouble() * (m.detectedCount.toDouble() / m.totalCount.coerceAtLeast(1).toDouble())
 
         fun pickBest(a: AutoAlignmentResult?, b: AutoAlignmentResult): AutoAlignmentResult {
             if (a == null) return b
             val ma = a.provisionalMesh
             val mb = b.provisionalMesh
-            if (mb != null && (ma == null || mb.detectedCount >= ma.detectedCount)) return b
+            if (mb != null && (ma == null || meshQuality(mb) >= meshQuality(ma))) return b
             if (ma != null) return a.copy(attempt = a.attempt.copy(elapsedMs = elapsedMs()))
             return if (b.attempt.placedNodeCount >= a.attempt.placedNodeCount &&
                 b.attempt.clusteredCandidateCount >= a.attempt.clusteredCandidateCount
@@ -696,7 +700,8 @@ object MeshAligner {
             limitHint = max(24, (spec.totalAnchors * 1.3).toInt()),
             minLen = minLen,
             maxLen = maxLen,
-            expectedAspect = expectedAspect
+            expectedAspect = expectedAspect,
+            dominantPhaseDeg = clusterRes.dominantPhaseDeg
         )
         if (basis == null) {
             return AlignmentAttempt(
@@ -827,7 +832,8 @@ object MeshAligner {
                 limitHint = 160,
                 minLen = minLen,
                 maxLen = maxLen,
-                expectedAspect = 1.0
+                expectedAspect = 1.0,
+                dominantPhaseDeg = clusterRes.dominantPhaseDeg
             )
             if (basis == null) {
                 if (lastFailure == null) {
@@ -1453,7 +1459,8 @@ object MeshAligner {
         limitHint: Int,
         minLen: Double,
         maxLen: Double,
-        expectedAspect: Double
+        expectedAspect: Double,
+        dominantPhaseDeg: Double? = null
     ): BasisSeed? {
         val n = candidates.size
         val maxScore = candidates.maxOf { it.score }
@@ -1503,9 +1510,9 @@ object MeshAligner {
                     if (angle < Math.toRadians(55.0) || angle > Math.toRadians(125.0)) continue
 
                     val ratio = lenB / (lenA + 1e-9)
-                    if (ratio < min(expectedAspect, 1.0 / expectedAspect) * 0.55 ||
-                        ratio > max(expectedAspect, 1.0 / expectedAspect) * 1.85
-                    ) continue
+                    val minRatio = if (abs(expectedAspect - 1.0) < 1e-3) 0.63 else min(expectedAspect, 1.0 / expectedAspect) * 0.65
+                    val maxRatio = if (abs(expectedAspect - 1.0) < 1e-3) 1.59 else max(expectedAspect, 1.0 / expectedAspect) * 1.54
+                    if (ratio < minRatio || ratio > maxRatio) continue
 
                     // Score over a 5x5 local lattice (-2..2, -2..2) against strong anchors.
                     var matches = 0
@@ -1542,7 +1549,8 @@ object MeshAligner {
                     if (matches < 3) continue
 
                     // Reject 2x multiples and diagonal bases: true fundamental tile basis
-                    // has no strong anchors at half-integer offsets.
+                    // has no strong anchors at half-integer offsets. Single weak noise hits
+                    // on small grids are only lightly penalized so they cannot override the true basis.
                     val halfOffsets = arrayOf(
                         doubleArrayOf(0.5, 0.0),
                         doubleArrayOf(-0.5, 0.0),
@@ -1552,24 +1560,42 @@ object MeshAligner {
                         doubleArrayOf(0.5, -0.5)
                     )
                     var halfHits = 0
-                    val halfTol = 0.24 * min(lenA, lenB)
+                    var halfHitScoreSum = 0.0
+                    val halfTol = 0.18 * min(lenA, lenB)
                     val halfTolSq = halfTol * halfTol
                     for (ho in halfOffsets) {
                         val hx = c.x + ho[0] * ax + ho[1] * bx
                         val hy = c.y + ho[0] * ay + ho[1] * by
+                        var bestHalfScore = -1.0
                         for (k in 0 until strongCount) {
                             val dx = strongX[k] - hx
                             if (abs(dx) > halfTol) continue
                             val dy = strongY[k] - hy
                             if (abs(dy) > halfTol) continue
-                            if (dx * dx + dy * dy <= halfTolSq) {
-                                halfHits++
-                                break
+                            if (dx * dx + dy * dy <= halfTolSq && strongScore[k] > bestHalfScore) {
+                                bestHalfScore = strongScore[k]
                             }
                         }
+                        if (bestHalfScore >= 0.0) {
+                            halfHits++
+                            halfHitScoreSum += bestHalfScore
+                        }
+                    }
+                    val halfPenalty = if (halfHits >= 2) 6.0 * halfHits else 0.8 * halfHitScoreSum
+
+                    val phasePenalty = if (dominantPhaseDeg != null) {
+                        val expectedAxis = -Math.toRadians(dominantPhaseDeg)
+                        val rawA = abs(angleDiff(atan2(ay, ax), expectedAxis)) % (PI / 2.0)
+                        val modA = min(rawA, (PI / 2.0) - rawA)
+                        val rawB = abs(angleDiff(atan2(by, bx), expectedAxis)) % (PI / 2.0)
+                        val modB = min(rawB, (PI / 2.0) - rawB)
+                        0.75 * ((modA + modB) / (PI / 4.0))
+                    } else {
+                        0.0
                     }
 
-                    val basisScore = scoreSum + c.score - 0.12 * errSum - 0.18 * (lenA + lenB) / minLen - 6.0 * halfHits
+                    val excessAspect = (abs(ln(ratio)) - 0.16).coerceAtLeast(0.0)
+                    val basisScore = scoreSum + c.score - 0.12 * errSum - 0.18 * (lenA + lenB) / minLen - halfPenalty - phasePenalty - 1.2 * excessAspect
                     if (bestSeed == null || basisScore > bestSeed.score) {
                         bestSeed = BasisSeed(i, ax, ay, bx, by, basisScore)
                     }

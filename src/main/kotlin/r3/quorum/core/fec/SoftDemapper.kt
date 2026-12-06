@@ -24,7 +24,9 @@ object SoftDemapper {
         cal: CalibratedGrid,
         mesh: AlignedMesh,
         anyFrameDetected: Array<BooleanArray>? = null,
-        perCellWeightSum: FloatArray? = null
+        perCellWeightSum: FloatArray? = null,
+        empiricalPayloadRmse: Double? = null,
+        llrScale: Float = 1.0f
     ): FloatArray {
         val pts = constellation.points
         val cSize = pts.size
@@ -42,6 +44,10 @@ object SoftDemapper {
         val maxFj = (spec.anchorRows - 1).toDouble()
         val maxA = (spec.anchorCols - 2).coerceAtLeast(0)
         val maxB = (spec.anchorRows - 2).coerceAtLeast(0)
+        val minAnchorU = originU
+        val maxAnchorU = originU + maxFi * spec.tileStepCols
+        val minAnchorV = originV
+        val maxAnchorV = originV + maxFj * spec.tileStepRows * spec.rowScale
 
         val medianWeight: Float = if (perCellWeightSum != null && payloadCellIndices.isNotEmpty()) {
             val weights = FloatArray(payloadCellIndices.size) { perCellWeightSum[payloadCellIndices[it]] }
@@ -80,7 +86,12 @@ object SoftDemapper {
                     (1.0 - fx) * fy * r01 +
                     fx * fy * r11).coerceIn(0.04, 0.45)
 
-                val twoSigmaSq = (2.0 * rmseTile * rmseTile).toFloat()
+                val baseRmse = if (empiricalPayloadRmse != null && empiricalPayloadRmse > 0.0) {
+                    kotlin.math.max(rmseTile, empiricalPayloadRmse.coerceIn(0.04, 0.45))
+                } else {
+                    rmseTile
+                }
+                val twoSigmaSq = (2.0 * baseRmse * baseRmse).toFloat()
 
                 var rel: Float = if (anyFrameDetected != null) {
                     var det = 0
@@ -119,6 +130,27 @@ object SoftDemapper {
                         rel *= (ratio / 0.25f).coerceIn(0.15f, 1.0f)
                     }
                 }
+
+                // Attenuate extrapolated cells outside the outermost anchor hull (e.g., curled paper edges drifting toward white quiet zone).
+                val outU = when {
+                    cc.x < minAnchorU -> minAnchorU - cc.x
+                    cc.x > maxAnchorU -> cc.x - maxAnchorU
+                    else -> 0.0
+                }
+                val outV = when {
+                    cc.y < minAnchorV -> minAnchorV - cc.y
+                    cc.y > maxAnchorV -> cc.y - maxAnchorV
+                    else -> 0.0
+                }
+                val outDist = kotlin.math.hypot(outU, outV)
+                if (outDist > 1.0) {
+                    val excess = (outDist - 1.0).toFloat()
+                    rel /= (1f + 0.14f * excess * excess)
+                    if (outDist >= 2.5 && rv > 0.72f && gv > 0.72f && bv > 0.72f) {
+                        rel *= 0.65f
+                    }
+                }
+
                 rel = rel.coerceIn(0.05f, 1.0f)
 
                 for (s in 0 until cSize) {
@@ -142,7 +174,7 @@ object SoftDemapper {
                             if (d < minD1) minD1 = d
                         }
                     }
-                    val llr = (((minD1 - minD0) / twoSigmaSq) * rel).coerceIn(-16f, 16f)
+                    val llr = (((minD1 - minD0) / twoSigmaSq) * rel * llrScale).coerceIn(-16f, 16f)
                     out[bitOutBase + bit] = llr
                 }
             }

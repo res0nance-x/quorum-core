@@ -508,6 +508,8 @@ object LocalColorCalibrator {
 
         var wErrSq = 0.0
         var wSum = 0.0
+        var wSumObs = 0.0
+        var wSqSumObs = 0.0
         for (idx in pairs.indices) {
             val p = pairs[idx]
             val w = weights[idx]
@@ -523,9 +525,15 @@ object LocalColorCalibrator {
             val db = pb - p.trueB
             wErrSq += w * (dr * dr + dg * dg + db * db)
             wSum += w * 3.0
+            wSumObs += w
+            wSqSumObs += w * w
         }
 
-        return AffineColorTransform(m, if (wSum > 0.0) sqrt(wErrSq / wSum) else 0.0)
+        val nEff = if (wSqSumObs > 1e-12) (wSumObs * wSumObs) / wSqSumObs else pairs.size.toDouble()
+        val effDof = if (termCount == 8) 6.5 else 4.0
+        val dofScale = if (nEff > 1.0) nEff / max(nEff - effDof, nEff * 0.35) else 1.0
+
+        return AffineColorTransform(m, if (wSum > 0.0) sqrt((wErrSq / wSum) * dofScale) else 0.0)
     }
 
     private fun solveNxNMultiRhs(

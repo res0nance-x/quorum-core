@@ -14,15 +14,17 @@ data class ToneCalibrationResult(
     val gammaR: Double,
     val gammaG: Double,
     val gammaB: Double,
-    val usedEm: Boolean
+    val usedEm: Boolean,
+    val empiricalPayloadRmse: Double? = null
 )
 
 /**
- * Monitor- and camera-agnostic mid-tone adaptation for multi-level constellations (Color-16 / Color-32).
+ * Monitor- and camera-agnostic mid-tone and centroid adaptation across constellations (RGB-8 / Color-16 / Color-32).
  *
  * Stage 2a estimates a per-channel monotonic power gamma via marginal quantile matching against
- * nominal sRGB symbol coordinates. Stage 2b refines cluster centroids with MAP-regularized Soft-EM
- * to absorb ISP S-curves and local tone-mapping shifts across displays and cameras.
+ * nominal sRGB symbol coordinates for constellations with intermediate levels. Stage 2b refines
+ * cluster centroids with MAP-regularized Soft-EM to absorb ISP S-curves, local tone-mapping shifts,
+ * and print gamut distortions (e.g., CMYK Red/Magenta convergence).
  */
 object ToneCurveCalibrator {
 
@@ -35,10 +37,11 @@ object ToneCurveCalibrator {
         mesh: AlignedMesh,
         anyFrameDetected: Array<BooleanArray>? = null
     ): ToneCalibrationResult {
-        if (!baseConstellation.hasIntermediateLevels() || baseConstellation.chromaOnly) {
-            return ToneCalibrationResult(baseConstellation, 1.0, 1.0, 1.0, usedEm = false)
+        if (baseConstellation.chromaOnly) {
+            return ToneCalibrationResult(baseConstellation, 1.0, 1.0, 1.0, usedEm = false, empiricalPayloadRmse = null)
         }
 
+        val hasIntermediate = baseConstellation.hasIntermediateLevels()
         val mSize = baseConstellation.size
         val basePts = baseConstellation.srgbPoints
         val reliable = collectReliableCells(
@@ -50,6 +53,16 @@ object ToneCurveCalibrator {
         )
 
         if (reliable.size < 128) {
+            if (!hasIntermediate) {
+                return ToneCalibrationResult(
+                    baseConstellation,
+                    1.0,
+                    1.0,
+                    1.0,
+                    usedEm = false,
+                    empiricalPayloadRmse = null
+                )
+            }
             val nominalPts = Array(mSize) { i -> basePts[i].copyOf() }
             val fallback = ColorConstellation(
                 name = "${baseConstellation.name}_SRGB",
@@ -59,17 +72,31 @@ object ToneCurveCalibrator {
                 perceptualSrgb = false,
                 srgbPoints = nominalPts
             )
-            return ToneCalibrationResult(fallback, 1.0, 1.0, 1.0, usedEm = false)
+            return ToneCalibrationResult(fallback, 1.0, 1.0, 1.0, usedEm = false, empiricalPayloadRmse = null)
         }
 
-        val gammaR = estimateChannelGamma(calibratedSrgb, reliable, 0, basePts)
-        val gammaG = estimateChannelGamma(calibratedSrgb, reliable, 1, basePts)
-        val gammaB = estimateChannelGamma(calibratedSrgb, reliable, 2, basePts)
-        val gammas = doubleArrayOf(gammaR, gammaG, gammaB)
-
-        val mu0 = Array(mSize) { s ->
-            DoubleArray(3) { ch ->
-                basePts[s][ch].toDouble().coerceIn(0.0, 1.0).pow(gammas[ch])
+        val gammaR: Double
+        val gammaG: Double
+        val gammaB: Double
+        val mu0: Array<DoubleArray>
+        if (hasIntermediate) {
+            gammaR = estimateChannelGamma(calibratedSrgb, reliable, 0, basePts)
+            gammaG = estimateChannelGamma(calibratedSrgb, reliable, 1, basePts)
+            gammaB = estimateChannelGamma(calibratedSrgb, reliable, 2, basePts)
+            val gammas = doubleArrayOf(gammaR, gammaG, gammaB)
+            mu0 = Array(mSize) { s ->
+                DoubleArray(3) { ch ->
+                    basePts[s][ch].toDouble().coerceIn(0.0, 1.0).pow(gammas[ch])
+                }
+            }
+        } else {
+            gammaR = 1.0
+            gammaG = 1.0
+            gammaB = 1.0
+            mu0 = Array(mSize) { s ->
+                DoubleArray(3) { ch ->
+                    basePts[s][ch].toDouble().coerceIn(0.0, 1.0)
+                }
             }
         }
         val mu = Array(mSize) { s -> mu0[s].copyOf() }
@@ -87,9 +114,9 @@ object ToneCurveCalibrator {
             reliable
         }
 
-        val sigma = cal.meanAnchorRmse.coerceIn(0.035, 0.11)
+        val sigma = if (hasIntermediate) cal.meanAnchorRmse.coerceIn(0.035, 0.11) else cal.meanAnchorRmse.coerceIn(0.05, 0.18)
         val invTwoSigmaSq = 1.0 / (2.0 * sigma * sigma)
-        val priorW = 0.12 * (emSample.size.toDouble() / mSize)
+        val priorW = (if (hasIntermediate) 0.12 else 0.08) * (emSample.size.toDouble() / mSize)
         val num = Array(mSize) { DoubleArray(3) }
         val den = DoubleArray(mSize)
         val d2 = DoubleArray(mSize)
@@ -131,7 +158,7 @@ object ToneCurveCalibrator {
             }
 
             for (s in 0 until mSize) {
-                val maxShift = if (isCorner[s]) 0.10 else 0.18
+                val maxShift = if (!hasIntermediate) 0.28 else if (isCorner[s]) 0.10 else 0.18
                 for (ch in 0 until 3) {
                     val updated = (num[s][ch] + priorW * mu0[s][ch]) / (den[s] + priorW)
                     mu[s][ch] = updated
@@ -141,8 +168,41 @@ object ToneCurveCalibrator {
             }
         }
 
-        val emHealthy = minPairwiseDistance(mu) >= 0.08
+        val minSep = if (hasIntermediate) 0.08 else 0.35
+        val emHealthy = minPairwiseDistance(mu) >= minSep
         val chosen = if (emHealthy) mu else mu0
+
+        var sqErrSum = 0.0
+        var wTotal = 0.0
+        for (cellIdx in emSample) {
+            val base = cellIdx * 3
+            val rv = calibratedSrgb[base].toDouble()
+            val gv = calibratedSrgb[base + 1].toDouble()
+            val bv = calibratedSrgb[base + 2].toDouble()
+            var minD = Double.POSITIVE_INFINITY
+            for (s in 0 until mSize) {
+                val dr = rv - chosen[s][0]
+                val dg = gv - chosen[s][1]
+                val db = bv - chosen[s][2]
+                val dSq = dr * dr + dg * dg + db * db
+                d2[s] = dSq
+                if (dSq < minD) minD = dSq
+            }
+            var sumP = 0.0
+            for (s in 0 until mSize) {
+                val p = exp(-(d2[s] - minD) * invTwoSigmaSq)
+                resp[s] = p
+                sumP += p
+            }
+            val invSumP = if (sumP > 1e-12) 1.0 / sumP else 1.0 / mSize
+            for (s in 0 until mSize) {
+                val w = resp[s] * invSumP
+                sqErrSum += w * d2[s]
+                wTotal += w
+            }
+        }
+        val empiricalPayloadRmse = if (wTotal > 1e-6) sqrt(sqErrSum / (3.0 * wTotal)) else null
+
         val finalPts = Array(mSize) { s ->
             floatArrayOf(chosen[s][0].toFloat(), chosen[s][1].toFloat(), chosen[s][2].toFloat())
         }
@@ -160,7 +220,8 @@ object ToneCurveCalibrator {
             gammaR = gammaR,
             gammaG = gammaG,
             gammaB = gammaB,
-            usedEm = emHealthy
+            usedEm = emHealthy,
+            empiricalPayloadRmse = empiricalPayloadRmse
         )
     }
 
@@ -180,8 +241,15 @@ object ToneCurveCalibrator {
         val maxA = (spec.anchorCols - 2).coerceAtLeast(0)
         val maxB = (spec.anchorRows - 2).coerceAtLeast(0)
 
-        val out = IntArray(payloadCellIndices.size)
-        var count = 0
+        val minAnchorCol = spec.anchorMarginCols
+        val maxAnchorCol = spec.anchorMarginCols + (spec.anchorCols - 1) * spec.tileStepCols
+        val minAnchorRow = spec.anchorMarginRows
+        val maxAnchorRow = spec.anchorMarginRows + (spec.anchorRows - 1) * spec.tileStepRows
+
+        val interior = IntArray(payloadCellIndices.size)
+        var interiorCount = 0
+        val border = IntArray(payloadCellIndices.size)
+        var borderCount = 0
         for (cellIdx in payloadCellIndices) {
             val base = cellIdx * 3
             val r = calibratedSrgb[base]
@@ -210,10 +278,22 @@ object ToneCurveCalibrator {
             }
 
             if (rel >= 0.75) {
-                out[count++] = cellIdx
+                val insideHull = col in minAnchorCol..maxAnchorCol && row in minAnchorRow..maxAnchorRow
+                if (insideHull) {
+                    interior[interiorCount++] = cellIdx
+                } else {
+                    border[borderCount++] = cellIdx
+                }
             }
         }
-        return out.copyOf(count)
+        return if (interiorCount >= 128) {
+            interior.copyOf(interiorCount)
+        } else {
+            val combined = IntArray(interiorCount + borderCount)
+            System.arraycopy(interior, 0, combined, 0, interiorCount)
+            System.arraycopy(border, 0, combined, interiorCount, borderCount)
+            combined
+        }
     }
 
     private fun estimateChannelGamma(

@@ -41,8 +41,8 @@ data class QuorumEncodeOptions(
     val compression: CompressionMode = CompressionMode.AUTO,
     val targetAspectRatio: Double = 4.0 / 3.0,
     val renderPitchPx: Int? = null,
-    val minAnchorCols: Int = 4,
-    val minAnchorRows: Int = 4
+    val minAnchorCols: Int = 3,
+    val minAnchorRows: Int = 3
 )
 
 data class EncodedQuorum(
@@ -231,9 +231,17 @@ object QuorumCodec {
 
     fun defaultRenderPitchPx(spec: GridSpec, options: QuorumEncodeOptions): Int {
         return options.renderPitchPx ?: if (options.medium == TargetMedium.PRINT) {
-            if (spec.totalCells > 50_000) 6 else 10
+            when {
+                spec.totalCells > 50_000 -> 6
+                spec.totalCells > 5_000 -> 10
+                else -> 16
+            }
         } else {
-            if (spec.totalCells > 50_000) 4 else 6
+            when {
+                spec.totalCells > 50_000 -> 4
+                spec.totalCells > 5_000 -> 6
+                else -> 12
+            }
         }
     }
 
@@ -306,8 +314,8 @@ object QuorumCodec {
         requiredPayloadCells: Int,
         latticeType: LatticeType,
         targetAspectRatio: Double = 4.0 / 3.0,
-        minAnchorCols: Int = 4,
-        minAnchorRows: Int = 4
+        minAnchorCols: Int = 3,
+        minAnchorRows: Int = 3
     ): GridSpec {
         val tileStep = 16
         val margin = 4
@@ -334,7 +342,7 @@ object QuorumCodec {
 
                 val bounds = spec.canonicalBounds()
                 val aspect = bounds.width / max(bounds.height, 1e-6)
-                val aspectPenalty = abs(kotlin.math.ln(aspect / targetAspectRatio)) * 15000.0
+                val aspectPenalty = abs(kotlin.math.ln(aspect / targetAspectRatio)) * spec.totalCells.toDouble() * 0.45
                 val obj = spec.totalCells.toDouble() + aspectPenalty
                 if (obj < bestScore) {
                     // Verify exact payload index count once as a sanity check.
@@ -685,7 +693,8 @@ object QuorumCodec {
             cal = cal,
             mesh = finalMesh,
             anyFrameDetected = anyFrameDetected,
-            perCellWeightSum = perCellWeightSum
+            perCellWeightSum = perCellWeightSum,
+            empiricalPayloadRmse = toneEq.empiricalPayloadRmse
         )
         val eqBlockLlrs = SpatialInterleaver.deinterleaveAndDescrambleLlrs(eqSlotLlrs, activeCodedBits)
 
@@ -721,13 +730,79 @@ object QuorumCodec {
                     cal = cal,
                     mesh = finalMesh,
                     anyFrameDetected = anyFrameDetected,
-                    perCellWeightSum = perCellWeightSum
+                    perCellWeightSum = perCellWeightSum,
+                    empiricalPayloadRmse = toneCal.empiricalPayloadRmse
                 )
                 val calBlockLlrs = SpatialInterleaver.deinterleaveAndDescrambleLlrs(calSlotLlrs, activeCodedBits)
                 Parallel.parallelFor(failedBlocks.size, minChunkSize = 1) { idx ->
                     val b = failedBlocks[idx]
                     val retry = QcLdpcCodec.decodeBlock(fecRate, calBlockLlrs, b * QcLdpcCodec.N)
                     if (retry.converged) blockResults[b] = retry
+                }
+            }
+        }
+
+        var remainingFailed = (0 until numBlocks).filter { blockResults[it]?.converged != true }
+        if (remainingFailed.isNotEmpty()) {
+            // Fallback A: softer LLR temperature on existing eqBlockLlrs for overconfident blocks.
+            Parallel.parallelFor(remainingFailed.size, minChunkSize = 1) { idx ->
+                val b = remainingFailed[idx]
+                val off = b * QcLdpcCodec.N
+                val scaled = FloatArray(QcLdpcCodec.N) { k -> eqBlockLlrs[off + k] * 0.55f }
+                val retry = QcLdpcCodec.decodeBlock(fecRate, scaled, 0)
+                if (retry.converged) blockResults[b] = retry
+            }
+
+            remainingFailed = (0 until numBlocks).filter { blockResults[it]?.converged != true }
+            if (remainingFailed.isNotEmpty()) {
+                // Fallback B: 3x4 affine calibration (linear for RGB-8, sRGB for multi-level) + Soft-EM.
+                val affineSrgb = baseCst.hasIntermediateLevels()
+                val affineCal = LocalColorCalibrator.calibrate(
+                    finalRefImage,
+                    finalMesh,
+                    preSampledRgb = finalSampled,
+                    inSrgbSpace = affineSrgb,
+                    useTrilinear = false
+                )
+                val affineTone = ToneCurveCalibrator.adapt(
+                    calibratedSrgb = affineCal.rgb,
+                    spec = exactSpec,
+                    payloadCellIndices = payloadIndices,
+                    baseConstellation = baseCst,
+                    cal = affineCal,
+                    mesh = finalMesh,
+                    anyFrameDetected = anyFrameDetected
+                )
+                val affineSlotLlrs = SoftDemapper.demapConstellationToLlrs(
+                    spec = exactSpec,
+                    constellation = affineTone.adaptedConstellation,
+                    payloadCellIndices = payloadIndices,
+                    calibratedRgb = affineCal.rgb,
+                    cal = affineCal,
+                    mesh = finalMesh,
+                    anyFrameDetected = anyFrameDetected,
+                    perCellWeightSum = perCellWeightSum,
+                    empiricalPayloadRmse = affineTone.empiricalPayloadRmse
+                )
+                val affineBlockLlrs = SpatialInterleaver.deinterleaveAndDescrambleLlrs(affineSlotLlrs, activeCodedBits)
+                Parallel.parallelFor(remainingFailed.size, minChunkSize = 1) { idx ->
+                    val b = remainingFailed[idx]
+                    val retry = QcLdpcCodec.decodeBlock(fecRate, affineBlockLlrs, b * QcLdpcCodec.N)
+                    if (retry.converged) blockResults[b] = retry
+                }
+
+                // Fallback C: averaged trilinear + affine LLRs for any blocks still failing.
+                remainingFailed = (0 until numBlocks).filter { blockResults[it]?.converged != true }
+                if (remainingFailed.isNotEmpty()) {
+                    Parallel.parallelFor(remainingFailed.size, minChunkSize = 1) { idx ->
+                        val b = remainingFailed[idx]
+                        val off = b * QcLdpcCodec.N
+                        val combined = FloatArray(QcLdpcCodec.N) { k ->
+                            0.5f * (eqBlockLlrs[off + k] + affineBlockLlrs[off + k])
+                        }
+                        val retry = QcLdpcCodec.decodeBlock(fecRate, combined, 0)
+                        if (retry.converged) blockResults[b] = retry
+                    }
                 }
             }
         }
